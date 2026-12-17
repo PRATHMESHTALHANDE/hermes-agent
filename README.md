@@ -14,7 +14,7 @@
 
 > **Hermes Agent** is the self-improving AI agent originally built by [Nous Research](https://nousresearch.com). It features a closed learning loop, autonomous skill creation, multi-platform gateways (Telegram, Discord, Slack, CLI), and native tool calling.
 >
-> **This edition supercharges Hermes with remote, free, high-performance cloud compute:** Run frontier 32B+ open-weight models (like **Qwen-2.5-Coder-32B**) on **Kaggle's Free Dual NVIDIA Tesla T4 GPUs (30 GB combined VRAM)** and securely stream responses to your local machine via Cloudflare Quick Tunnels — zero expensive local hardware or cloud API subscriptions required.
+> **This edition supercharges Hermes with remote, free, high-performance cloud compute:** Run frontier 32B+ open-weight models (like **Qwen-2.5-Coder-32B**) on **Kaggle's Free Dual NVIDIA Tesla T4 GPUs (30 GB combined VRAM)** and securely stream responses to your local machine via an account-free **Pinggy SSH Tunnel (Port 443)** — zero expensive local hardware or cloud API subscriptions required.
 
 ---
 
@@ -28,7 +28,7 @@ flowchart LR
         GPU1["Tesla T4 #1 (14.6 GB VRAM)"]
         Disk["57.6 GB Working Storage (/kaggle/working)"]
         OllamaEngine["Ollama Multi-GPU Daemon\n• Layer Splitting (OLLAMA_SCHED_SPREAD=1)\n• VRAM Residency (OLLAMA_KEEP_ALIVE=-1)\n• Native 128k Context (32.8B Q4_K_M)"]
-        TunnelHost["Cloudflare Quick Tunnel (cloudflared)"]
+        TunnelHost["Pinggy SSH Tunnel (Port 443)"]
 
         GPU0 <--> OllamaEngine
         GPU1 <--> OllamaEngine
@@ -37,7 +37,7 @@ flowchart LR
     end
 
     subgraph Internet["🌐 Zero-Config Secure Edge"]
-        PublicEdge["https://<ephemeral-id>.trycloudflare.com/v1"]
+        PublicEdge["https://<ephemeral-id>.run.pinggy-free.link/v1"]
         TunnelHost <--> PublicEdge
     end
 
@@ -62,18 +62,16 @@ Most developer laptops (e.g. RTX 3050/4060 with 4GB–8GB VRAM) cannot run a 32B
 ### Step 2: Run the 4 Server Cells
 Either import [`Hermes_Omni_Kaggle_Launcher.ipynb`](Hermes_Omni_Kaggle_Launcher.ipynb) directly into Kaggle, or paste these 4 cells into your notebook:
 
-#### **Cell 1: Install System Prerequisites, Ollama & Cloudflared**
-*(Installs `zstd`, configures dual-GPU layer distribution, and starts Ollama in background)*
+#### **Cell 1: Install System Prerequisites, SSH Client & Ollama**
+*(Installs `zstd` and `openssh-client`, configures dual-GPU layer distribution, and starts Ollama in background)*
 ```python
-import os, sys, subprocess, time, shutil
+import os, subprocess, time, shutil
 from pathlib import Path
 
 !pkill -9 -f "ollama" 2>/dev/null || true
-!pkill -9 -f "cloudflared" 2>/dev/null || true
-!DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq zstd wget curl procps
+!pkill -9 -f "ssh.*pinggy" 2>/dev/null || true
+!DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq zstd wget curl procps openssh-client
 !curl -fsSL https://ollama.com/install.sh | sh
-!wget -q -nc https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -O /usr/local/bin/cloudflared
-!chmod +x /usr/local/bin/cloudflared
 
 models_dir = Path("/kaggle/working/ollama_models")
 models_dir.mkdir(parents=True, exist_ok=True)
@@ -105,38 +103,47 @@ subprocess.run([ollama_bin, "pull", "qwen2.5-coder:32b"], check=True)
 subprocess.run([ollama_bin, "list"], check=True)
 ```
 
-#### **Cell 3: Launch Cloudflare Quick Tunnel**
-*(Exposes port 11434 over public HTTPS and outputs your setup commands)*
+#### **Cell 3: Launch Pinggy SSH Tunnel (Port 443)**
+*(Exposes port 11434 over public HTTPS without an account/token and outputs your setup commands)*
 ```python
-import subprocess, time, re, requests, os
-cf_log = open("/kaggle/working/cloudflared.log", "w")
-tunnel_proc = subprocess.Popen([
-    "/usr/local/bin/cloudflared", "tunnel", "--url", "http://127.0.0.1:11434"
-], stdout=cf_log, stderr=cf_log)
+import os, subprocess, time, re, requests
+!pkill -9 -f "ssh.*pinggy" 2>/dev/null || true
+
+log_f = open("/kaggle/working/tunnel.log", "w")
+tunnel_proc = subprocess.Popen(
+    [
+        "ssh", "-T", "-p", "443",
+        "-o", "StrictHostKeyChecking=no",
+        "-o", "ServerAliveInterval=30",
+        "-R0:127.0.0.1:11434",
+        "a.pinggy.io",
+    ],
+    stdin=subprocess.PIPE, stdout=log_f, stderr=log_f, start_new_session=True,
+)
 
 TUNNEL_URL = None
 start_time = time.time()
 while time.time() - start_time < 35:
     time.sleep(1)
-    if os.path.exists("/kaggle/working/cloudflared.log"):
-        with open("/kaggle/working/cloudflared.log", "r") as f:
-            match = re.search(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com", f.read())
+    if os.path.exists("/kaggle/working/tunnel.log"):
+        with open("/kaggle/working/tunnel.log", "r") as f:
+            match = re.search(r"https://[a-zA-Z0-9.-]+\.(?:pinggy-free\.link|pinggy\.link|free\.pinggy\.net)", f.read())
             if match:
                 TUNNEL_URL = match.group(0)
                 break
 
 if not TUNNEL_URL:
-    raise RuntimeError("Failed to obtain Cloudflare Tunnel URL. Check /kaggle/working/cloudflared.log")
+    raise RuntimeError("Failed to obtain Pinggy Tunnel URL. Check /kaggle/working/tunnel.log")
 
 print("=" * 65)
 print("🎉 OLLAMA 32B DUAL-GPU BRAIN IS LIVE!")
 print(f"🌍 Public Endpoint : {TUNNEL_URL}")
 print("=" * 65)
-print(f"\nhermes config set model.provider custom")
+print("\nhermes config set model.provider custom")
 print(f"hermes config set model.base_url {TUNNEL_URL}/v1")
-print(f"hermes config set model.api_key ollama")
-print(f"hermes config set model.default qwen2.5-coder:32b")
-print(f"hermes config set model.context_length 131072")
+print("hermes config set model.api_key ollama")
+print("hermes config set model.default qwen2.5-coder:32b")
+print("hermes config set model.context_length 131072")
 print("\nhermes")
 ```
 
@@ -163,7 +170,7 @@ On your PC, open a terminal in this repository and run the 5 configuration comma
 
 ```powershell
 hermes config set model.provider custom
-hermes config set model.base_url https://<YOUR-TUNNEL>.trycloudflare.com/v1
+hermes config set model.base_url https://<YOUR-TUNNEL>.run.pinggy-free.link/v1
 hermes config set model.api_key ollama
 hermes config set model.default qwen2.5-coder:32b
 hermes config set model.context_length 131072
@@ -171,8 +178,15 @@ hermes config set model.context_length 131072
 
 Launch Hermes:
 ```powershell
-hermes
+hermes            # Interactive CLI
+hermes --tui      # Full-screen Terminal UI
+hermes dashboard  # Web Dashboard UI
 ```
+
+> **Windows Application Control Note:** If Windows Smart App Control blocks `hermes.exe`, run Hermes using the Python interpreter inside your staged Hermes venv instead (find its path with `hermes doctor` or under `$env:LOCALAPPDATA\hermes\installs\...\environments\...\venv\Scripts\python.exe`):
+> ```powershell
+> function hermes { & "<YOUR-HERMES-VENV>\Scripts\python.exe" -m hermes_cli.main @args }
+> ```
 
 **Tip for maximum response speed:** Inside Hermes chat, run:
 ```text
@@ -201,7 +215,7 @@ Because Kaggle gives you **29.2 GB VRAM**, you can easily swap models in Cell 2 
 
 * **The 64K Context Floor:** Hermes Agent enforces a 64,000-token safety floor for reliable multi-turn agent workflows. While Ollama reports 32,768 by default, Qwen-2.5-Coder natively supports **128,000 (131,072) tokens**. Running `hermes config set model.context_length 131072` informs Hermes of the model's true capability and bypasses the floor check cleanly.
 * **Storage Redirection:** Kaggle's root drive (`/`) is limited to $\sim 15\text{ GB}$ free space. Setting `OLLAMA_MODELS=/kaggle/working/ollama_models` places models in the 57.6 GB scratch partition, preventing download failures.
-* **Unbounded Cloudflared Buffering:** Writing `cloudflared` logs directly to `/kaggle/working/cloudflared.log` prevents Linux pipe buffer deadlocks (which occur when using `subprocess.PIPE` without active reading).
+* **Pinggy Over Port 443:** Uses SSH over TCP port 443 (`a.pinggy.io`) with `stdin=subprocess.PIPE` and `start_new_session=True`, avoiding Kaggle UDP/QUIC blocks and Cloudflare Quick Tunnel (`*.trycloudflare.com`) DNS propagation failures. Free Pinggy tunnels expire after 60 minutes — stop Cell 4, re-run Cell 3, and restart Cell 4 to get a fresh URL.
 
 Detailed documentation is available in **[`docs/KAGGLE_DUAL_T4_32B_SETUP.md`](docs/KAGGLE_DUAL_T4_32B_SETUP.md)**.
 
@@ -209,7 +223,7 @@ Detailed documentation is available in **[`docs/KAGGLE_DUAL_T4_32B_SETUP.md`](do
 
 ## 🔒 Zero Secret Leak Architecture
 
-* **No Static Credentials:** Cloudflare Quick Tunnels generate ephemeral public subdomains on the fly without requiring Cloudflare account credentials.
+* **No Static Credentials:** Pinggy generates ephemeral public subdomains on the fly over SSH without requiring account credentials or API tokens.
 * **Strict `.gitignore`:** All secrets (`.env`, `.op.env`), user states (`~/.hermes/`), and local API keys are strictly excluded from git.
 * **Pre-commit Sanitation:** All launcher notebooks are committed with cleared execution outputs (`outputs: []`).
 
@@ -218,7 +232,9 @@ Detailed documentation is available in **[`docs/KAGGLE_DUAL_T4_32B_SETUP.md`](do
 ## 💻 Standard Hermes Agent Features
 
 ```bash
-hermes              # Interactive CLI / TUI — start conversation
+hermes              # Interactive CLI — start conversation
+hermes --tui        # Full-screen Terminal UI
+hermes dashboard    # Local Web Dashboard UI
 hermes model        # Choose your LLM provider and model
 hermes tools        # Configure enabled tools (terminal, files, search)
 hermes gateway      # Start multi-platform messaging gateway (Telegram, Discord, Slack)
